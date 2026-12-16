@@ -17,6 +17,11 @@
 const RAIZ_NOMBRE = 'Biblioteca-Virtual';
 const DOMINIO = 'udhi.edu.mx';
 const CACHE_SEG = 3000; // < 1 h: los thumbnailLink de Drive caducan
+// La hoja de accesos solo recibe aperturas de libros que están en el catálogo, con un tope por persona.
+const ID_DRIVE = /^[A-Za-z0-9_-]{10,100}$/;
+const ABRIR_MAX = 60;          // aperturas registradas por persona…
+const ABRIR_VENTANA_SEG = 600; // …en 10 minutos; las demás no se anotan
+const CELDA_MAX = 200;         // caracteres por celda de la hoja de accesos
 
 function doGet() {
   const correo = (Session.getActiveUser().getEmail() || '').toLowerCase();
@@ -28,17 +33,60 @@ function doGet() {
   }
   registrar_(correo, 'ENTRADA', '', '');
   const t = HtmlService.createTemplateFromFile('Index');
-  t.datos = JSON.stringify(catalogo_());
+  // `<` escapado: un nombre de archivo con «</script>» no puede cerrar el script de la página.
+  t.datos = JSON.stringify(catalogo_()).replace(/</g, '\\u003c');
   t.correo = correo;
   return t.evaluate()
     .setTitle('Biblioteca Virtual UDHI')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
-/** Lo llama la página al abrir un documento. */
-function abrir(id, titulo, categoria) {
-  registrar_(Session.getActiveUser().getEmail(), 'ABRIR', categoria, titulo);
+/**
+ * Lo llama la página al abrir un documento. Cualquier cuenta del dominio puede invocarla con lo
+ * que quiera, así que no se anota nada de lo que manda la página: el id tiene que existir en el
+ * catálogo y el título y la categoría se toman de ahí. Los otros dos argumentos se ignoran (la
+ * página los sigue mandando). Devuelve false si no se anotó.
+ */
+function abrir(id) {
+  if (typeof id !== 'string' || !ID_DRIVE.test(id)) return false;
+  const correo = (Session.getActiveUser().getEmail() || '').toLowerCase();
+  if (!correo.endsWith('@' + DOMINIO)) return false;
+  const libro = libroDelCatalogo_(id);
+  if (!libro) return false;
+  if (!dentroDelTope_(correo)) return false;
+  registrar_(correo, 'ABRIR', libro.categoria, libro.titulo);
   return true;
+}
+
+/** {titulo, categoria} del libro con ese id en el catálogo (cacheado), o null. */
+function libroDelCatalogo_(id) {
+  const cat = catalogo_();
+  for (let i = 0; i < cat.length; i++) {
+    for (let j = 0; j < cat[i].l.length; j++) {
+      if (cat[i].l[j][0] === id) return {titulo: cat[i].l[j][1], categoria: cat[i].c};
+    }
+  }
+  return null;
+}
+
+/** Cuenta las aperturas de la persona en la ventana; false si ya pasó el tope. */
+function dentroDelTope_(correo) {
+  const cache = CacheService.getScriptCache();
+  const clave = 'abrir:' + correo.slice(0, 200);
+  const n = (+cache.get(clave) || 0) + 1;
+  if (n > ABRIR_MAX) return false;
+  cache.put(clave, String(n), ABRIR_VENTANA_SEG);
+  return true;
+}
+
+/**
+ * Texto seguro para una celda: sin caracteres de control, con tope de largo y, si empieza con
+ * = + - @ (aunque sea tras espacios), con apóstrofo para que Sheets no lo tome como fórmula.
+ */
+function celda_(v) {
+  let s = String(v == null ? '' : v).replace(/[\u0000-\u001F\u007F]/g, ' ').slice(0, CELDA_MAX);
+  if (/^\s*[=+\-@]/.test(s)) s = "'" + s;
+  return s;
 }
 
 function raiz_() {
@@ -131,7 +179,7 @@ function registrar_(correo, accion, categoria, titulo) {
     const id = PropertiesService.getScriptProperties().getProperty('LOG_ID');
     if (!id) return;
     SpreadsheetApp.openById(id).getSheets()[0]
-      .appendRow([new Date(), correo, accion, categoria, titulo]);
+      .appendRow([new Date(), celda_(correo), celda_(accion), celda_(categoria), celda_(titulo)]);
   } catch (e) {
     console.error('registrar_: ' + e);
   }
